@@ -5,8 +5,15 @@ on:
     branches: [ duo ]
   workflow_dispatch:
     inputs:
+      driver_source:
+        description: 'Built-in GPU driver to bundle'
+        type: choice
+        default: 'azahar-v51'
+        options:
+          - azahar-v51
+          - turnip-duo-auto
       driver_tag:
-        description: 'Turnip Duo release tag (e.g. 7.43 or latest)'
+        description: 'Release tag (for turnip-duo-auto: e.g. 7.43 or latest; for azahar-v51: e.g. turnip-v51)'
         required: false
         default: 'latest'
 
@@ -51,31 +58,42 @@ jobs:
           yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
           echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
 
-      - name: Download Turnip-Duo auto driver
+      - name: Download built-in Turnip driver
         env:
+          DRIVER_SOURCE: ${{ inputs.driver_source || 'azahar-v51' }}
           DRIVER_TAG: ${{ inputs.driver_tag || 'latest' }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ "$DRIVER_TAG" = "latest" ]; then
-            API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/latest"
+          if [ "$DRIVER_SOURCE" = "azahar-v51" ]; then
+            TAG="${DRIVER_TAG}"
+            if [ "$TAG" = "latest" ]; then
+              TAG="turnip-v51"
+            fi
+            API_URL="https://api.github.com/repos/rfandango/azahar-rf/releases/tags/${TAG}"
+            ASSET_REGEX='^Turnip_Azahar_v[0-9]+\.zip$'
           else
-            API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/tags/${DRIVER_TAG}"
+            if [ "$DRIVER_TAG" = "latest" ]; then
+              API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/latest"
+            else
+              API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/tags/${DRIVER_TAG}"
+            fi
+            ASSET_REGEX='^Turnip-Duo-v[0-9.]+-auto\.zip$'
           fi
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$API_URL")"
           TAG_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name')"
-          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .browser_download_url' | head -n 1)"
-          ASSET_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .name' | head -n 1)"
+          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | jq -r --arg re "$ASSET_REGEX" '.assets[] | select(.name | test($re)) | .browser_download_url' | head -n 1)"
+          ASSET_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r --arg re "$ASSET_REGEX" '.assets[] | select(.name | test($re)) | .name' | head -n 1)"
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            echo "ERROR: Could not find Turnip-Duo-*-auto.zip in release $TAG_NAME"
+            echo "ERROR: Could not find matching driver asset ($ASSET_REGEX) in release $TAG_NAME"
             exit 1
           fi
-          echo "Downloading $ASSET_NAME (release $TAG_NAME)..."
+          echo "Downloading $ASSET_NAME (source=$DRIVER_SOURCE, release=$TAG_NAME)..."
           rm -f src/android/app/gpu_driver/*.zip
           curl -fsSL -o "src/android/app/gpu_driver/${ASSET_NAME}" "$ASSET_URL"
           unzip -l "src/android/app/gpu_driver/${ASSET_NAME}"
           unzip -p "src/android/app/gpu_driver/${ASSET_NAME}" meta.json
-          echo "RESOLVED_DRIVER_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "RESOLVED_DRIVER_LABEL=${DRIVER_SOURCE}-${TAG_NAME}" >> "$GITHUB_ENV"
           echo "RESOLVED_DRIVER_ASSET=${ASSET_NAME}" >> "$GITHUB_ENV"
 
       - name: Build Android arm64 APK (vanilla release)
@@ -114,7 +132,7 @@ jobs:
           apksigner verify --print-certs "$APK_PATH"
           GITREV="$(git rev-parse --short HEAD)"
           mkdir -p artifacts
-          OUT_APK="artifacts/Azahar-RF-Duo-v${RESOLVED_DRIVER_TAG}-auto-arm64-${GITREV}.apk"
+          OUT_APK="artifacts/Azahar-RF-Duo-${RESOLVED_DRIVER_LABEL}-arm64-${GITREV}.apk"
           cp "$APK_PATH" "$OUT_APK"
           ls -lh "$OUT_APK"
           sha256sum "$OUT_APK"
