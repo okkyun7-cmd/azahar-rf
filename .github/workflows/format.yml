@@ -2,7 +2,7 @@ name: citra-format
 
 on:
   push:
-    branches: [ "*" ]
+    branches-ignore: [ "duo" ]
   pull_request:
     branches: [ master ]
 

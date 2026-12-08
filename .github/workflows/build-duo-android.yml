@@ -1,0 +1,126 @@
+name: Build Azahar RF Duo (Android)
+
+on:
+  push:
+    branches: [ duo ]
+  workflow_dispatch:
+    inputs:
+      driver_tag:
+        description: 'Turnip Duo release tag (e.g. 7.43 or latest)'
+        required: false
+        default: 'latest'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azahar-duo-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-duo:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Set up cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ${{ env.CCACHE_DIR }}
+          key: Linux-android-duo-arm64-${{ github.sha }}
+          restore-keys: |
+            Linux-android-duo-arm64-
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ccache apksigner curl jq unzip
+
+      - name: Update Android SDK CMake and accept licenses
+        run: |
+          yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
+
+      - name: Download Turnip-Duo auto driver
+        env:
+          DRIVER_TAG: ${{ inputs.driver_tag || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [ "$DRIVER_TAG" = "latest" ]; then
+            API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/latest"
+          else
+            API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/tags/${DRIVER_TAG}"
+          fi
+          RELEASE_JSON="$(curl -fsSL "$API_URL")"
+          TAG_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name')"
+          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .browser_download_url' | head -n 1)"
+          ASSET_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .name' | head -n 1)"
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "ERROR: Could not find Turnip-Duo-*-auto.zip in release $TAG_NAME"
+            exit 1
+          fi
+          echo "Downloading $ASSET_NAME (release $TAG_NAME)..."
+          rm -f src/android/app/gpu_driver/*.zip
+          curl -fsSL -o "src/android/app/gpu_driver/${ASSET_NAME}" "$ASSET_URL"
+          unzip -l "src/android/app/gpu_driver/${ASSET_NAME}"
+          unzip -p "src/android/app/gpu_driver/${ASSET_NAME}" meta.json
+          echo "RESOLVED_DRIVER_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "RESOLVED_DRIVER_ASSET=${ASSET_NAME}" >> "$GITHUB_ENV"
+
+      - name: Build Android arm64 APK (vanilla release)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          set -euo pipefail
+          export NDK_CCACHE="$(which ccache)"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            export ANDROID_KEYSTORE_FILE="${GITHUB_WORKSPACE}/ks.jks"
+            base64 --decode <<< "${ANDROID_KEYSTORE_B64}" > "${ANDROID_KEYSTORE_FILE}"
+          fi
+          cd src/android
+          chmod +x ./gradlew
+          ./gradlew assembleVanillaRelease -PabiFilter=arm64-v8a
+          ccache -s
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "${GITHUB_WORKSPACE}/ks.jks"
+
+      - name: Verify bundled driver and package APK
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find src/android/app/build/outputs/apk/vanilla/release -name '*.apk' | head -n 1)"
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Built APK not found"
+            exit 1
+          fi
+          echo "=== Verifying bundled Turnip driver inside APK ==="
+          unzip -l "$APK_PATH" | grep -E 'assets/gpu_driver/meta\.json|lib/arm64-v8a/libvulkan'
+          unzip -p "$APK_PATH" assets/gpu_driver/meta.json
+          apksigner verify --print-certs "$APK_PATH"
+          GITREV="$(git rev-parse --short HEAD)"
+          mkdir -p artifacts
+          OUT_APK="artifacts/Azahar-RF-Duo-v${RESOLVED_DRIVER_TAG}-auto-arm64-${GITREV}.apk"
+          cp "$APK_PATH" "$OUT_APK"
+          ls -lh "$OUT_APK"
+          sha256sum "$OUT_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AzaharDuo-apk
+          path: artifacts/*.apk
+          if-no-files-found: error
