@@ -54,6 +54,7 @@ jobs:
       - name: Download Turnip-Duo auto driver
         env:
           DRIVER_TAG: ${{ inputs.driver_tag || 'latest' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [ "$DRIVER_TAG" = "latest" ]; then
@@ -61,7 +62,7 @@ jobs:
           else
             API_URL="https://api.github.com/repos/okkyun7-cmd/turnip-adreno722-duo/releases/tags/${DRIVER_TAG}"
           fi
-          RELEASE_JSON="$(curl -fsSL "$API_URL")"
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$API_URL")"
           TAG_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name')"
           ASSET_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .browser_download_url' | head -n 1)"
           ASSET_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^Turnip-Duo-v[0-9.]+-auto\\.zip$")) | .name' | head -n 1)"
